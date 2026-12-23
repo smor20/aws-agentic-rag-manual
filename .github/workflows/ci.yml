@@ -1,0 +1,83 @@
+name: ci
+on:
+  push: { branches: [main] }
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.12" }
+      - uses: actions/setup-node@v4
+        with: { node-version: "22" }
+      - run: pip install -r requirements-dev.txt -r app/requirements.txt
+      - run: ruff check .
+      - run: pytest -q
+      - name: Build the image and run the embedding model with no network
+        run: |
+          docker build -t agentic-rag app
+          docker run --rm --network none --entrypoint python agentic-rag \
+            -c "import embeddings, chat, upload, ingest; print(embeddings.embed_query('hello').count(',') + 1)" \
+            | tee dims.txt
+          grep -qx 384 dims.txt
+      - run: npm install -g aws-cdk
+      - name: cdk synth
+        working-directory: infra
+        env:
+          CDK_DEFAULT_REGION: ap-south-1
+        run: cdk synth --quiet
+
+  deploy:
+    needs: test
+    # Skipped until the AWS_DEPLOY_ROLE_ARN repository variable is set (see README).
+    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request' && vars.AWS_DEPLOY_ROLE_ARN != ''
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write   # OIDC: short-lived AWS credentials, no stored keys
+    concurrency:
+      group: deploy-production
+      cancel-in-progress: false
+    env:
+      AWS_REGION: ap-south-1
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.12" }
+      - uses: actions/setup-node@v4
+        with: { node-version: "22" }
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.AWS_DEPLOY_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+      - run: pip install -r requirements-dev.txt
+      - run: npm install -g aws-cdk
+      - name: cdk deploy
+        working-directory: infra
+        env:
+          DB_ENDPOINT: ${{ vars.DB_ENDPOINT }}
+          DB_RESOURCE_ID: ${{ vars.DB_RESOURCE_ID }}
+        run: |
+          test -n "$DB_ENDPOINT" || { echo "Set the DB_ENDPOINT repository variable"; exit 1; }
+          test -n "$DB_RESOURCE_ID" || { echo "Set the DB_RESOURCE_ID repository variable"; exit 1; }
+          cdk deploy --require-approval never --outputs-file outputs.json \
+            -c db_endpoint="$DB_ENDPOINT" -c db_resource_id="$DB_RESOURCE_ID"
+      - name: Upload the sample document
+        run: |
+          BUCKET=$(jq -r .AgenticRagStack.DocsBucketName infra/outputs.json)
+          aws s3 cp sample_docs/company_handbook.md "s3://$BUCKET/documents/hr/company_handbook.md"
+      - name: Check both APIs reject a request without a token
+        run: |
+          URL=$(jq -r .AgenticRagStack.ApiUrl infra/outputs.json)
+          echo "ApiUrl: $URL"
+          for request in "POST /chat" "GET /documents"; do
+            set -- $request
+            CODE=$(curl -sS --retry 3 --max-time 60 -o response.json -w '%{http_code}' -X "$1" "$URL$2")
+            echo "$request -> HTTP $CODE $(cat response.json)"
+            test "$CODE" = 401
+          done

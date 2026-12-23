@@ -1,0 +1,57 @@
+# One-time setup, run with admin credentials (e.g. in the CloudFormation console). Creates the role that
+# GitHub Actions assumes via OIDC. It can only use the CDK bootstrap roles and upload documents.
+AWSTemplateFormatVersion: "2010-09-09"
+Description: GitHub Actions OIDC deploy role for the agentic RAG stack
+
+Parameters:
+  SubjectPrefix:
+    Type: String
+    Description: >-
+      Prefix of the OIDC "sub" claim for the repository, e.g. repo:owner/name. Get it with
+      gh api repos/OWNER/NAME/actions/oidc/customization/sub
+  ExistingProviderArn:
+    Type: String
+    Default: ""
+    Description: Set only if the account already has the GitHub OIDC provider.
+
+Conditions:
+  CreateProvider: !Equals [!Ref ExistingProviderArn, ""]
+
+Resources:
+  GitHubProvider:
+    Type: AWS::IAM::OIDCProvider
+    Condition: CreateProvider
+    Properties:
+      Url: https://token.actions.githubusercontent.com
+      ClientIdList: [sts.amazonaws.com]
+
+  DeployRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: github-actions-agentic-rag-deploy
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Federated: !If [CreateProvider, !Ref GitHubProvider, !Ref ExistingProviderArn]
+            Action: sts:AssumeRoleWithWebIdentity
+            Condition:
+              StringEquals:
+                token.actions.githubusercontent.com:aud: sts.amazonaws.com
+                token.actions.githubusercontent.com:sub: !Sub "${SubjectPrefix}:ref:refs/heads/main"
+      Policies:
+        - PolicyName: deploy
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: sts:AssumeRole
+                Resource: !Sub "arn:${AWS::Partition}:iam::${AWS::AccountId}:role/cdk-hnb659fds-*-${AWS::AccountId}-${AWS::Region}"
+              - Effect: Allow
+                Action: s3:PutObject
+                Resource: !Sub "arn:${AWS::Partition}:s3:::agentic-rag-docs-${AWS::AccountId}-${AWS::Region}/documents/*"
+
+Outputs:
+  RoleArn:
+    Value: !GetAtt DeployRole.Arn

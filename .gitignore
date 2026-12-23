@@ -1,0 +1,15 @@
+__pycache__/
+*.pyc
+.venv/
+venv/
+.env
+cdk.out/
+.pytest_cache/
+.ruff_cache/
+*.egg-info/
+.DS_Store
+.synth/
+outputs.json
+.deepeval/
+
+desktop.ini
